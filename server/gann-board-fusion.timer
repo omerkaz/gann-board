@@ -1,0 +1,10 @@
+[Unit]
+Description=Gann Board Fusion snapshot every 5 min
+
+[Timer]
+OnCalendar=*:1/5:10
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

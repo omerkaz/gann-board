@@ -1,0 +1,7 @@
+[Unit]
+Description=Gann Board: Fusion cTrader snapshot -> GitHub data branch
+
+[Service]
+Type=oneshot
+ExecStart=/home/hermes/markets/gann-board/server/publish.sh
+TimeoutStartSec=600
