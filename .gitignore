@@ -1,0 +1,6 @@
+server/out/
+server/cache/
+server/data-repo/
+server/.publish.lock
+server/__pycache__/
+test/*.tmp.json
