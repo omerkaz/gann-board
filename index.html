@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b0f14">
+  <meta name="color-scheme" content="dark">
+  <title>Gann Board</title>
+  <meta name="description" content="Binance spot USDT coins inside the Gann Square of 144 box on 15m, 1h, 4h, 1d, 1w.">
+  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/viz.css">
+</head>
+<body>
+  <header class="top">
+    <div class="top-row">
+      <div class="brand">
+        <h1>Gann Board</h1>
+        <div class="sub">Binance spot + broker markets · Gann Square of 144 (73-bar box)</div>
+      </div>
+      <div class="status" id="status" aria-live="polite">
+        <div class="st-line"><span class="dot" id="status-dot"></span><span id="status-text">connecting…</span></div>
+        <div class="st-broker" id="status-broker" hidden></div>
+        <div class="prog" id="status-prog"><i id="status-bar"></i></div>
+      </div>
+    </div>
+    <div class="top-row second">
+      <nav class="tabs" role="tablist">
+        <a href="#board" class="tab" role="tab" data-tab="board" id="tab-board">Board</a>
+        <a href="#map" class="tab" role="tab" data-tab="map" id="tab-map">Map</a>
+      </nav>
+      <div class="legend" id="legend" aria-label="Zone legend"></div>
+    </div>
+  </header>
+
+  <main class="panes">
+    <section class="pane" id="pane-board" role="tabpanel" aria-labelledby="tab-board"></section>
+    <section class="pane" id="pane-map" role="tabpanel" aria-labelledby="tab-map" hidden></section>
+  </main>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

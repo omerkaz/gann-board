@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>viz harness</title>
+<link rel="stylesheet" href="../css/viz.css">
+<style>
+  body { margin: 0; background: #0b0f14; color: #e5e7eb; font-family: system-ui, sans-serif; }
+  #bar { padding: 6px; display: flex; gap: 8px; align-items: center; }
+  #map { padding: 4px; }
+</style>
+</head>
+<body>
+<div id="bar"><button id="btc" type="button">openDetail BTCUSDT</button><span id="prog"></span></div>
+<div id="map"></div>
+<script type="module">
+  import { start, state, subscribe } from '../js/store.js';
+  import { mountMap } from '../js/map.js';
+  import { openDetail } from '../js/detail.js';
+  window.__state = state;
+  window.__openDetail = openDetail;
+  subscribe(s => { document.getElementById('prog').textContent = `${s.loaded}/${s.total}`; });
+  window.__map = mountMap(document.getElementById('map'));
+  document.getElementById('btc').onclick = () => openDetail('BTCUSDT');
+  window.__errors = [];
+  window.addEventListener('error', e => window.__errors.push(String(e.message)));
+  start();
+</script>
+</body>
+</html>
