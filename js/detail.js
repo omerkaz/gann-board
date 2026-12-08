@@ -1,14 +1,23 @@
 // detail.js — coin detail overlay: candles + rolling Gann box history + current box levels,
 // plus a per-TF table from the store. Export: openDetail(sym, tf = '15m'), closeDetail().
 // Loads Lightweight Charts v4 itself (once). One overlay at a time; cleans up on close.
+// Tabs cover every TF in TFS (9), independent of the board's active set: the chart fetches its own
+// bars on demand. The table uses store.cell for active TFs and shows a dash for inactive ones.
+// Broker (fusion) symbols have no 1m/3m/5m data until the live backend exists: those tabs are disabled.
 
 import { boxFromKlines, LEVELS, N } from './gann.js';
 import { fetchKlines, currentOpen, TF_MS } from './data.js';
-import { state, subscribe, cell, TFS } from './store.js';
+import * as S from './store.js';
 import { ZONE_COLORS, LEVEL_COLORS, BG, PANEL, GRID, TEXT, MUTED } from './palette.js';
 
 const LWC_URL = 'https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js';
 const BARS = 300;
+const { state, subscribe, cell, TFS } = S;
+const PRIMARY = S.PRIMARY_TF || '15m';
+const BROKER_LTF = new Set(['1m', '3m', '5m']);
+const BROKER_LTF_MSG = 'Broker 1m/3m/5m needs the live backend';
+const MONTH_MS = 31 * 864e5;
+const activeSet = () => (Array.isArray(state.activeTfs) && state.activeTfs.length ? new Set(state.activeTfs) : new Set(TFS));
 let lwcPromise = null;
 let current = null;
 
@@ -62,9 +71,9 @@ function h(tag, cls, text) {
 
 export function closeDetail() { if (current) current.close(); }
 
-export function openDetail(sym, tf = '15m') {
+export function openDetail(sym, tf = PRIMARY) {
   if (current) current.close();
-  if (!TFS.includes(tf)) tf = '15m';
+  if (!TFS.includes(tf)) tf = PRIMARY;
   const fallback = { sym, base: sym.replace(/USDT$/, ''), change24h: null, price: NaN,
     source: /USDT$/.test(sym) ? 'binance' : 'fusion', group: /USDT$/.test(sym) ? 'Crypto' : undefined };
   // universe rows may be replaced on refresh (fusion snapshot ~5 min) → always look the row up fresh
@@ -73,6 +82,9 @@ export function openDetail(sym, tf = '15m') {
   const isFusion = () => (u.source || (/USDT$/.test(sym) ? 'binance' : 'fusion')) === 'fusion';
   const fmt = p => fmtPrice(p, u);
   const decimals = p => priceDecimals(p, u);
+  // TF not available for this symbol (broker LTF until the live backend exists)
+  const unsupported = t => state.status[sym]?.[t] === 'unsupported' || (isFusion() && BROKER_LTF.has(t));
+  if (unsupported(tf)) tf = PRIMARY;
 
   // ---------- DOM ----------
   const overlay = h('div', 'gd-overlay');
@@ -106,6 +118,8 @@ export function openDetail(sym, tf = '15m') {
   for (const t of TFS) {
     const b = h('button', 'gd-tab', t);
     b.type = 'button'; b.dataset.tf = t;
+    if (t === '15m' || t === '1d') b.classList.add('gd-gs');   // LTF | core | HTF group starts
+    if (unsupported(t)) { b.disabled = true; b.title = BROKER_LTF_MSG; }
     tabs.appendChild(b); tabBtns[t] = b;
   }
   const boxInfo = h('span', 'gd-boxinfo gd-num', '');
@@ -167,17 +181,27 @@ export function openDetail(sym, tf = '15m') {
       : 'Binance spot';
   }
   function updateTable() {
+    const actv = activeSet();
     for (const t of TFS) {
       const r = rows[t];
       r.tr.classList.toggle('gd-active', t === curTf);
-      const c = cell(sym, t);
-      const sig = c ? [c.zone, c.pos.toFixed(4), c.nearest, c.nearestDistPct.toFixed(3), c.box.levels.MID, c.aboveMid].join('|') : 'x';
+      const un = unsupported(t), on = actv.has(t);
+      const st = state.status[sym]?.[t];
+      const c = !un && on ? cell(sym, t) : null;
+      const sig = c ? [c.zone, c.pos.toFixed(4), c.nearest, c.nearestDistPct.toFixed(3), c.box.levels.MID, c.aboveMid].join('|')
+        : un ? 'un' : !on ? 'off' : 'x' + (st || '');
       if (sig === r.sig) continue;
       r.sig = sig;
       const [, zone, pos, near, mid, vs] = r.cells;
+      r.tr.classList.toggle('gd-dis', un);
+      r.tr.classList.toggle('gd-off', !un && !on);
+      r.tr.title = un ? BROKER_LTF_MSG : !on ? `${t} is not an active board column (enable it in Timeframes); open the tab for its chart` : '';
       if (!c) {
-        zone.innerHTML = '<span class="gd-muted">loading</span>';
-        pos.textContent = near.textContent = mid.textContent = vs.textContent = '--';
+        const why = un ? 'needs live backend' : !on ? '\u2014' : st === 'short' ? 'n/a (<73 bars)'
+          : st === 'flat' ? 'flat box' : st === 'error' ? 'error, retrying' : st === undefined ? 'loading' : 'no data';
+        zone.innerHTML = '';
+        zone.appendChild(h('span', 'gd-muted', why));
+        pos.textContent = near.textContent = mid.textContent = vs.textContent = un || !on ? '\u2014' : '--';
         vs.className = 'gd-c-vs';
         continue;
       }
@@ -235,7 +259,14 @@ export function openDetail(sym, tf = '15m') {
     }
     if (token !== loadToken || closed) return;
     if (!chart) buildChart(LWC);
-    if (!k || !k.length) { msg.textContent = 'no data'; return; }
+    if (!k || !k.length) {
+      msg.textContent = 'no data';
+      candles.setData([]); for (const key in lines) lines[key].setData([]);
+      for (const pl of priceLines) candles.removePriceLine(pl);
+      priceLines = []; last = null; curBox = null;
+      boxInfo.textContent = `box ${t}: no data`;
+      return;
+    }
 
     const cd = k.map(r => ({ time: Math.floor(+r[0] / 1000), open: +r[1], high: +r[2], low: +r[3], close: +r[4] }));
     const series = { H: [], L: [], MID: [], U4: [], L4: [] };
@@ -268,7 +299,7 @@ export function openDetail(sym, tf = '15m') {
       const range = (curBox.H - curBox.L) / curBox.L * 100;
       boxInfo.textContent = `box ${t}: L ${fmt(curBox.L)} \u2013 H ${fmt(curBox.H)} (${range.toFixed(1)}%)`;
     } else {
-      boxInfo.textContent = `box ${t}: not enough history`;
+      boxInfo.textContent = `box ${t}: not enough history (${k.length} of ${N} bars)`;
     }
     chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, cd.length - 160), to: cd.length + 3 });
     msg.hidden = true;
@@ -290,10 +321,10 @@ export function openDetail(sym, tf = '15m') {
     if (isFusion()) {
       // broker snapshot: refetch bars when a newer snapshot lands; only touch the bar while it is still forming
       if (u.asOf && u.asOf > asOfLoaded) { asOfLoaded = u.asOf; scheduleReload(); return; }
-      if (Date.now() >= last.time * 1000 + TF_MS[curTf]) return;   // closed bar / weekend gap: leave it
+      if (Date.now() >= last.time * 1000 + (TF_MS[curTf] || MONTH_MS)) return;   // closed bar / weekend gap: leave it
     } else {
       const openNow = Math.floor(currentOpen(curTf) / 1000);
-      if (openNow > last.time) {
+      if (openNow > last.time) {        // NaN (TF unknown to currentOpen) → never true, no reload loop
         if (reloadedFor !== openNow) { reloadedFor = openNow; scheduleReload(); }
         return;
       }
@@ -309,17 +340,24 @@ export function openDetail(sym, tf = '15m') {
   // ---------- events ----------
   tabs.addEventListener('click', e => {
     const b = e.target.closest('.gd-tab');
-    if (b && b.dataset.tf !== curTf) load(b.dataset.tf);
+    if (b && !b.disabled && b.dataset.tf !== curTf) load(b.dataset.tf);
   });
   tbody.addEventListener('click', e => {
     const tr = e.target.closest('tr');
-    if (tr && tr.dataset.tf && tr.dataset.tf !== curTf) load(tr.dataset.tf);
+    if (tr && tr.dataset.tf && tr.dataset.tf !== curTf && !unsupported(tr.dataset.tf)) load(tr.dataset.tf);
   });
   const onKey = e => { if (e.key === 'Escape') close(); };
   document.addEventListener('keydown', onKey);
   overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
   xBtn.addEventListener('click', close);
-  const unsub = subscribe((st, reason) => { if (reason !== 'error') updateLive(); });
+  // 'prices' fires nearly every frame (websocket for all coins): only react when this symbol changed
+  let seenPrice, seenUni;
+  const unsub = subscribe((st, reason) => {
+    if (reason === 'error') return;
+    if (reason === 'prices' && st.prices[sym] === seenPrice && st.universe === seenUni) return;
+    seenPrice = st.prices[sym]; seenUni = st.universe;
+    updateLive();
+  });
 
   function close() {
     if (closed) return;

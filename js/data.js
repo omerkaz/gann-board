@@ -12,8 +12,10 @@ const STABLE = new Set(['USDC', 'FDUSD', 'TUSD', 'USDP', 'DAI', 'BUSD', 'EUR', '
 // Binance leveraged tokens were <MAJOR>UP/DOWN (all delisted) — must never match JUP, SYRUP…
 const LEVERAGED = /^(BTC|ETH|BNB|XRP|ADA|DOT|LINK|LTC|TRX|XLM|EOS|FIL|SXP|UNI|AAVE|SUSHI|YFI|1INCH|BCH|XTZ)(UP|DOWN)USDT$|(BULL|BEAR)USDT$/;
 
-export const TFS = ['15m', '1h', '4h', '1d', '1w'];
-export const TF_MS = { '15m': 9e5, '1h': 36e5, '4h': 144e5, '1d': 864e5, '1w': 6048e5 };
+export const TFS = ['1m', '3m', '5m', '15m', '1h', '4h', '1d', '1w', '1M'];
+// 1M is a calendar month (use currentOpen/nextOpen for boundaries); its TF_MS is a 31-day upper bound.
+export const TF_MS = { '1m': 6e4, '3m': 18e4, '5m': 3e5, '15m': 9e5, '1h': 36e5, '4h': 144e5, '1d': 864e5,
+  '1w': 6048e5, '1M': 26784e5 };
 
 let hostIdx = 0, active = 0, last = 0, pausedUntil = 0;
 const waiters = [];
@@ -112,8 +114,47 @@ export async function fetchPrices() {
   return new Map(t.map(x => [x.symbol, +x.price]));
 }
 
-// Open time of the candle currently forming for tf (Binance: UTC-aligned; 1w opens Monday 00:00 UTC).
+// Open time of the candle currently forming for tf (Binance: UTC-aligned; 1w opens Monday 00:00 UTC,
+// 1M opens on the 1st 00:00 UTC).
 export function currentOpen(tf, now = Date.now()) {
+  if (tf === '1M') { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); }
   if (tf === '1w') { const mon = 4 * 864e5; return Math.floor((now - mon) / TF_MS['1w']) * TF_MS['1w'] + mon; }
   return Math.floor(now / TF_MS[tf]) * TF_MS[tf];
+}
+
+// ── Binance websocket: kline_1m for every coin → live price + local rollover of the small TFs.
+// Market-data-only endpoint; ≤1024 streams per connection, ≤5 client msgs/s → subscribe in chunks.
+const WS_HOSTS = ['wss://data-stream.binance.vision/stream', 'wss://stream.binance.com:9443/stream'];
+export function openKlineStream(syms, onKline, onState = () => {}) {
+  let ws, closed = false, tries = 0, hostI = 0;
+  const conns = [];
+  const chunks = [];
+  for (let i = 0; i < syms.length; i += 1000) chunks.push(syms.slice(i, i + 1000));
+  function connect(list, slot) {
+    const sock = new WebSocket(WS_HOSTS[hostI % WS_HOSTS.length]);
+    conns[slot] = sock;
+    sock.onopen = async () => {
+      tries = 0; onState('open');
+      const params = list.map(s => s.toLowerCase() + '@kline_1m');
+      for (let i = 0, id = 1; i < params.length; i += 200, id++) {
+        if (sock.readyState !== 1) return;
+        sock.send(JSON.stringify({ method: 'SUBSCRIBE', params: params.slice(i, i + 200), id }));
+        await sleep(300);
+      }
+    };
+    sock.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      const k = m.data && m.data.k;
+      if (k) onKline(k.s, [k.t, +k.o, +k.h, +k.l, +k.c], k.x);
+    };
+    sock.onclose = () => {
+      onState('closed');
+      if (closed) return;
+      hostI++; tries++;
+      setTimeout(() => connect(list, slot), Math.min(30000, 1000 * 2 ** tries));  // Binance drops after 24h too
+    };
+    sock.onerror = () => { try { sock.close(); } catch (e) {} };
+  }
+  chunks.forEach((c, i) => connect(c, i));
+  return { close() { closed = true; conns.forEach(c => { try { c.close(); } catch (e) {} }); } };
 }

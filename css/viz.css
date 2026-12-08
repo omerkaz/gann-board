@@ -123,6 +123,8 @@
   font: 12px var(--gv-mono); padding: 4px 10px; cursor: pointer;
 }
 .gd-tab.gd-on { color: var(--gv-text); border-color: #e5e7eb; background: #1f2937; }
+.gd-tab.gd-gs { margin-left: 8px; }
+.gd-tab:disabled { opacity: 0.35; cursor: not-allowed; border-style: dashed; }
 .gd-boxinfo { margin-left: auto; color: var(--gv-muted); font-size: 11px; }
 .gd-chartwrap { position: relative; height: min(480px, 58vh); margin: 0 10px; border: 1px solid var(--gv-grid); border-radius: 4px; overflow: hidden; }
 .gd-chart { position: absolute; inset: 0; }
@@ -141,6 +143,9 @@
 .gd-table tbody tr:hover { background: var(--gv-panel); }
 .gd-table tr.gd-active { background: #172030; }
 .gd-table tr.gd-active td:first-child { box-shadow: inset 2px 0 0 #e5e7eb; }
+.gd-table tr.gd-off td, .gd-table tr.gd-dis td { color: #6b7280; }
+.gd-table tr.gd-dis { cursor: not-allowed; }
+.gd-table tr.gd-dis:hover { background: transparent; }
 .gd-c-tf { font-weight: bold; }
 .gd-c-pos, .gd-c-mid { text-align: right; }
 .gd-chip { display: inline-block; padding: 1px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; }
@@ -151,7 +156,9 @@
   .gd-modal { width: 100%; height: 100%; max-height: none; border: 0; border-radius: 0; }
   .gd-head { gap: 8px; padding: 6px 8px; padding-top: max(6px, env(safe-area-inset-top)); }
   .gd-tabs { padding: 6px 8px; }
-  .gd-tab { padding: 5px 9px; }
+  .gd-tabs { gap: 3px; }
+  .gd-tab { padding: 5px 6px; }
+  .gd-tab.gd-gs { margin-left: 5px; }
   .gd-boxinfo { flex-basis: 100%; margin-left: 0; }
   .gd-head { flex-wrap: wrap; }
   .gd-src { order: 10; flex-basis: 100%; white-space: normal; }

@@ -61,6 +61,8 @@ document.addEventListener('coin:open', async e => {
 });
 
 // ---------- tabs ----------
+// mountBoard must run before start(): it calls setActiveTFs(saved Timeframes picker set), so the
+// initial scan only fetches the active TFs (each TF costs ~520 requests).
 const panes = { board: $('pane-board'), map: $('pane-map') };
 const board = mountBoard(panes.board);
 let mapMounted = false;
@@ -108,7 +110,8 @@ function renderStatus(s) {
     const t = s.updatedAt || universeAt;
     // store.js never clears state.error, so only surface it while prices are actually stale
     const stale = Date.now() - t > 15000 || (s.total === 0 && !!s.error);
-    txt = `live · updated ${hhmmss(t)}` + (loading ? ' · refreshing boxes' : '') + (stale && s.error ? ' · ' + s.error : '');
+    const polling = s.wsLive === false && s.total > 0;   // crypto websocket down → 15 s REST polling
+    txt = `live · updated ${hhmmss(t)}` + (polling ? ' · polling' : '') + (loading ? ' · refreshing boxes' : '') + (stale && s.error ? ' · ' + s.error : '');
     cls = stale ? 'warn' : 'live';
   }
   const key = txt + cls;

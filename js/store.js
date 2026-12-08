@@ -3,35 +3,48 @@
 // state = {
 //   universe: [{sym, base, group, source, rank, quoteVol, change24h, price, asOf?, digits?}],
 //             // fusion rows first (Metals, FX, Indices, Energy, Agri — curated order), then crypto by volume
+//   activeTfs: [...],                          // TFs being loaded/shown (subset of TFS, TFS order); setActiveTFs()
 //   boxes:   { [sym]: { [tf]: box|null } },   // from gann.boxFromKlines (frozen until next candle)
-//   status:  { [sym]: { [tf]: 'ok' | 'short' (<73 bars, new listing) | 'flat' (H==L) | 'error' (stale box kept, retrying) } }
-//            // undefined = still loading
+//   status:  { [sym]: { [tf]: 'ok' | 'short' (<73 bars) | 'flat' (H==L) | 'error' (stale box kept, retrying)
+//                            | 'unsupported' (broker 1m/3m/5m — needs the live backend) } }   undefined = loading
 //   prices:  { [sym]: number },
-//   loaded, total,                             // Binance kline fetch progress (sym×tf jobs, initial load)
-//   fusionAsOf,                                // ms timestamp of the broker snapshot (0 = unavailable)
+//   loaded, total,                             // Binance kline fetch progress (initial loads of active TFs)
+//   fusionAsOf, wsLive,                        // broker snapshot time; crypto websocket connected?
 //   updatedAt, error
 // }
 // cell(sym, tf) → { box, ...gann.locate(box, price) } | null   ← what UIs render.
-// subscribe(fn) → fn(state, reason) on every change; reason ∈ 'universe'|'boxes'|'prices'|'error'.
-// Binance boxes refetch when a new candle opens (box is frozen at open); live prices every 5 s.
-// Fusion rows refresh from the snapshot every 60 s (the snapshot itself is ~5 min fresh).
+// subscribe(fn) → fn(state, reason); reason ∈ 'universe'|'tfs'|'boxes'|'prices'|'error'.
+//
+// Crypto: REST loads the 73-bar window once per active TF. A kline_1m websocket for every coin then gives the live
+// price (~1-2 s) and rolls the 1m/3m/5m/15m windows LOCALLY (box = 72 closed + new open; merging max/min of the
+// REST forming bar with later 1m updates is exact). 1h+ refetch via REST at each candle open.
+// Fusion: snapshot every 60 s (snapshot itself ~5 min fresh); 1m/3m/5m unsupported until the live backend.
 
 import { boxFromKlines, locate, N } from './gann.js';
-import { TFS, fetchUniverse, fetchKlines, fetchPrices, currentOpen, fetchFusionSummary } from './data.js';
+import { TFS, TF_MS, fetchUniverse, fetchKlines, fetchPrices, currentOpen, fetchFusionSummary,
+  openKlineStream } from './data.js';
 
-const PRICE_MS = 5000, FUSION_MS = 60000;
-export const state = { universe: [], boxes: {}, status: {}, prices: {}, loaded: 0, total: 0, fusionAsOf: 0, updatedAt: 0, error: null };
+export const PRIMARY_TF = '15m';
+const LOCAL_TFS = new Set(['1m', '3m', '5m', '15m']);        // rolled locally from the 1m stream
+const FUSION_UNSUPPORTED = new Set(['1m', '3m', '5m']);
+const PRICE_MS = 15000, FUSION_MS = 60000;
+export const state = { universe: [], activeTfs: ['5m', '15m', '1h', '4h', '1d'], boxes: {}, status: {}, prices: {},
+  loaded: 0, total: 0, fusionAsOf: 0, wsLive: false, updatedAt: 0, error: null };
 const subs = new Set();
 let notifyQueued = null;
 const pending = new Set();
-let crypto = [], fusion = [];
+let crypto = [], fusion = [], started = false, lastWsMsg = 0;
+const requested = new Set();          // TFs whose initial crypto load has been queued
+const win = {};                       // win[sym][tf] = {closed: [[t,o,h,l,c] ×72], forming: [t,o,h,l,c]} for LOCAL_TFS
+const resync = new Set();             // `${sym}|${tf}` REST resyncs in flight
 
 export function subscribe(fn) { subs.add(fn); return () => subs.delete(fn); }
 function emit(reason, now = false) {
   if (now) { subs.forEach(f => f(state, reason)); return; }
   pending.add(reason);
   if (notifyQueued) return;                        // coalesce bursts (one render per frame), keep every reason
-  notifyQueued = requestAnimationFrame(() => {
+  const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : f => setTimeout(f, 16);
+  notifyQueued = raf(() => {
     notifyQueued = null;
     const rs = [...pending]; pending.clear();
     for (const r of rs) subs.forEach(f => f(state, r));
@@ -49,17 +62,20 @@ function rebuildUniverse() {
   state.universe = [...fusion, ...crypto].map((u, i) => ({ ...u, rank: i + 1 }));
 }
 
-// ── Binance
+// ── Binance REST
 async function loadBox(sym, tf, track, attempt = 0) {
   const want = currentOpen(tf);
   const row = (state.boxes[sym] ||= {}), st = (state.status[sym] ||= {});
   let retry = 0;
   try {
-    const k = await fetchKlines(sym, tf, 73);
-    const formingOpen = k.length ? +k[k.length - 1][0] : want;
+    const k = (await fetchKlines(sym, tf, 73)).map(r => [+r[0], +r[1], +r[2], +r[3], +r[4]]);
+    const formingOpen = k.length ? k[k.length - 1][0] : want;
     if (formingOpen < want && attempt < 5) retry = 2000 * (attempt + 1);  // Binance not rolled yet / clock skew
     const box = boxFromKlines(k), prev = row[tf];
-    if (!prev || !box || box.openTime >= prev.openTime) row[tf] = box;     // ignore out-of-order responses
+    if (!prev || !box || box.openTime >= prev.openTime) {                // ignore out-of-order responses
+      row[tf] = box;
+      if (LOCAL_TFS.has(tf) && k.length >= N) (win[sym] ||= {})[tf] = { closed: k.slice(-N, -1), forming: k[k.length - 1] };
+    }
     st[tf] = box ? 'ok' : (k.length < N ? 'short' : 'flat');
   } catch (e) {
     st[tf] = 'error';                                  // keep the previous (stale) box
@@ -71,17 +87,59 @@ async function loadBox(sym, tf, track, attempt = 0) {
   emit('boxes');
 }
 
-// track=true only for the initial load (progress bar); rollover refetches are silent.
+// track=true only for initial loads (progress bar); rollover refetches are silent. Row by row (volume order).
 async function loadBoxes(syms, tfs, track) {
+  if (!tfs.length) return;
   if (track) state.total += syms.length * tfs.length;
   const jobs = [];
   for (const s of syms) for (const tf of tfs) jobs.push(loadBox(s, tf, track));
   await Promise.all(jobs);
 }
 
+// ── Binance websocket → live price + local rollover of LOCAL_TFS
+function onKline(sym, k) {                       // k = [t1m, o, h, l, c] of the current 1m bar (so far)
+  lastWsMsg = Date.now();
+  if (!state.wsLive) { state.wsLive = true; emit('prices'); }
+  state.prices[sym] = k[4];
+  const w = win[sym];
+  if (w) {
+    for (const tf in w) {
+      if (!state.activeTfs.includes(tf)) continue;
+      const ms = TF_MS[tf], cur = w[tf], f = cur.forming;
+      const p = Math.floor(k[0] / ms) * ms;
+      if (p === f[0]) {                          // same TF bar: extend
+        if (k[2] > f[2]) f[2] = k[2];
+        if (k[3] < f[3]) f[3] = k[3];
+        f[4] = k[4];
+      } else if (p > f[0]) {
+        // new TF bar. Exact only if it directly follows and this 1m bar is its first minute (true open).
+        if (p !== f[0] + ms || k[0] !== p) { resyncBox(sym, tf); continue; }
+        cur.closed.push(f);
+        if (cur.closed.length > N - 1) cur.closed.shift();
+        cur.forming = [p, k[1], k[2], k[3], k[4]];
+        const box = boxFromKlines([...cur.closed, cur.forming]);
+        state.boxes[sym][tf] = box;
+        state.status[sym][tf] = box ? 'ok' : 'flat';
+        emit('boxes');
+      }                                          // p < f[0]: stale event, ignore
+    }
+  }
+  emit('prices');
+}
+
+function resyncBox(sym, tf) {                    // missed minutes / no-trade gap → REST is the source of truth
+  const key = sym + '|' + tf;
+  if (resync.has(key)) return;
+  resync.add(key);
+  delete win[sym][tf];
+  loadBox(sym, tf, false).finally(() => resync.delete(key));
+}
+
+// ── price polling fallback (only while the websocket is silent)
 let priceBusy = false;
 async function refreshPrices() {
-  if (priceBusy) return;
+  if (priceBusy || Date.now() - lastWsMsg < 10000) return;
+  if (state.wsLive) { state.wsLive = false; emit('prices'); }
   priceBusy = true;
   try {
     const m = await fetchPrices();
@@ -94,12 +152,15 @@ async function refreshPrices() {
 
 const lastOpen = {};
 function watchCandles() {
+  state.updatedAt = Math.max(state.updatedAt, lastWsMsg);
   for (const tf of TFS) {
     const o = currentOpen(tf);
-    if (lastOpen[tf] && o !== lastOpen[tf]) {
-      setTimeout(() => loadBoxes(crypto.map(u => u.sym), [tf], false), 3000); // let Binance open the candle
-    }
+    const rolled = lastOpen[tf] && o !== lastOpen[tf];
     lastOpen[tf] = o;
+    if (!rolled || !state.activeTfs.includes(tf) || !requested.has(tf)) continue;
+    // websocket-rolled TFs only need REST for coins without a local window (short history, resync, ws down)
+    const syms = crypto.map(u => u.sym).filter(s => !(LOCAL_TFS.has(tf) && state.wsLive && win[s]?.[tf]));
+    if (syms.length) setTimeout(() => loadBoxes(syms, [tf], false), 3000); // let Binance open the candle
   }
 }
 
@@ -125,6 +186,7 @@ async function refreshFusion(first = false) {
     state.prices[s.sym] = s.price;
     const b = (state.boxes[s.sym] ||= {}), st = (state.status[s.sym] ||= {});
     for (const tf of TFS) {
+      if (FUSION_UNSUPPORTED.has(tf)) { b[tf] = null; st[tf] = 'unsupported'; continue; }
       b[tf] = boxFromKlines(s.bars[tf]);
       st[tf] = b[tf] ? 'ok' : ((s.bars[tf] || []).length < N ? 'short' : 'flat');
     }
@@ -134,7 +196,21 @@ async function refreshFusion(first = false) {
   return true;
 }
 
+// ── public API
+export function setActiveTFs(tfs) {
+  const next = TFS.filter(t => tfs.includes(t));
+  if (!next.length) return;
+  state.activeTfs = next;
+  emit('tfs', true);
+  if (!started || !crypto.length) return;
+  const fresh = next.filter(t => !requested.has(t));
+  fresh.forEach(t => requested.add(t));
+  loadBoxes(crypto.map(u => u.sym), fresh, true);
+}
+
 export async function start() {
+  if (started) return;
+  started = true;
   const [uni] = await Promise.all([
     fetchUniverse().catch(e => { state.error = 'Binance unreachable (' + e.message + ')'; return []; }),
     refreshFusion(true),
@@ -146,10 +222,13 @@ export async function start() {
   if (state.error) emit('error', true);
   setInterval(refreshFusion, FUSION_MS);
   if (!crypto.length) return;
+  openKlineStream(crypto.map(u => u.sym), onKline, s => { if (s === 'closed') { state.wsLive = false; emit('prices'); } });
   watchCandles();
   setInterval(watchCandles, 5000);
   setInterval(refreshPrices, PRICE_MS);
-  await loadBoxes(crypto.map(u => u.sym), TFS, true);
+  const tfs = state.activeTfs.slice();
+  tfs.forEach(t => requested.add(t));
+  await loadBoxes(crypto.map(u => u.sym), tfs, true);
 }
 
 export { TFS };

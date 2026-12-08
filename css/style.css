@@ -11,9 +11,10 @@
   --tick: rgba(229,231,235,.28); --tick-edge: rgba(229,231,235,.5); --tick-mid: #e5e7eb;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Roboto Mono", "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  /* grid columns: rank, coin, 15m (primary), 1h, 4h, 1d, 1w, align */
+  /* grid columns: rank, coin, active TFs (15m primary wider; board.js sets --tf-cols/--tf-w), align */
   --w-rank: 34px; --w-coin: 118px; --w-tf1: 124px; --w-tf: 96px; --w-align: 48px;
   --row-h: 38px;
+  --gsep: #3b4a5e;   /* TF group separator (LTF | core | HTF) */
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
@@ -83,12 +84,23 @@ button, input, select { font: inherit; color: inherit; }
 .chip.clear { border-style: dashed; font-weight: 400; }
 .chip:focus-visible { outline: 1px solid var(--z8); }
 
+/* Timeframes column picker: one compact horizontal-scroll row */
+.ctl-row.tfpick { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 4px; -webkit-overflow-scrolling: touch; }
+.ctl-row.tfpick::-webkit-scrollbar { display: none; }
+.tfpick > * { flex: none; }
+.tfg-l { font: 600 9px var(--sans); text-transform: uppercase; letter-spacing: .06em; color: #6b7280;
+  padding-left: 7px; margin-left: 3px; border-left: 1px solid var(--gsep); align-self: stretch; display: flex; align-items: center; }
+.tfpick .ctl-lbl + .tfg-l { border-left: 0; padding-left: 0; margin-left: 0; }
+.chip.pick { border-radius: 5px; padding: 2px 8px; }
+.chip.pick.on { background: #1f2937; border-color: #4b5563; color: var(--text); }
+.chip.pick.primary.on { border-color: var(--z8); color: #67e8f9; background: #0f2129; }
+
 /* ---------- grid ---------- */
 .grid-scroll { flex: 1; min-height: 0; overflow: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
   position: relative; }
-.grid { width: max(100%, calc(var(--w-rank) + var(--w-coin) + var(--w-tf1) + 4 * var(--w-tf) + var(--w-align))); }
+.grid { width: max(100%, calc(var(--w-rank) + var(--w-coin) + var(--tf-w, var(--w-tf1) + 4 * var(--w-tf)) + var(--w-align))); }
 .row { display: grid; height: var(--row-h); align-items: stretch;
-  grid-template-columns: var(--w-rank) var(--w-coin) var(--w-tf1) repeat(4, var(--w-tf)) var(--w-align);
+  grid-template-columns: var(--w-rank) var(--w-coin) var(--tf-cols, var(--w-tf1) repeat(4, var(--w-tf))) var(--w-align);
   border-bottom: 1px solid var(--grid); background: var(--bg); cursor: pointer; }
 /* off-screen rows skip style/layout/paint: price ticks only cost what is visible */
 .rows .row { content-visibility: auto; contain-intrinsic-size: auto 600px auto var(--row-h); }
@@ -96,8 +108,14 @@ button, input, select { font: inherit; color: inherit; }
 .rows .row:hover .c-rank, .rows .row:hover .c-coin { background: #111823; }
 .row > div { min-width: 0; }
 
-.row.head { position: sticky; top: 0; z-index: 3; height: 28px; background: var(--panel); cursor: default;
+.heads { position: sticky; top: 0; z-index: 3; }
+.row.head { height: 28px; background: var(--panel); cursor: default;
   font: 600 11px var(--sans); color: var(--muted); }
+.row.ghead { height: 14px; background: var(--panel); cursor: default; border-bottom: 0; }
+.ghead .gh { border-left: 1px solid var(--gsep); font: 600 8.5px var(--sans); letter-spacing: .08em; text-transform: uppercase;
+  color: #6b7280; display: flex; align-items: center; justify-content: center; overflow: hidden; white-space: nowrap; }
+.ghead .gh-core { color: #5f8a96; }
+.row.ghead .c-rank, .row.ghead .c-coin { box-shadow: none; }
 .hc { display: flex; align-items: center; justify-content: center; gap: 3px; cursor: pointer; user-select: none;
   border-left: 1px solid var(--grid); padding: 0 4px; }
 .hc.c-coin { justify-content: flex-start; padding-left: 8px; }
@@ -111,7 +129,7 @@ button, input, select { font: inherit; color: inherit; }
 .c-rank, .c-coin { position: sticky; z-index: 1; background: var(--bg); }
 .c-rank { left: 0; }
 .c-coin { left: var(--w-rank); box-shadow: 1px 0 0 var(--grid), 4px 0 6px -4px rgba(0,0,0,.8); }
-.row.head .c-rank, .row.head .c-coin { z-index: 4; background: var(--panel); }
+.row.head .c-rank, .row.head .c-coin, .row.ghead .c-rank, .row.ghead .c-coin { z-index: 4; background: var(--panel); }
 .rows .c-rank { display: flex; align-items: center; justify-content: flex-end; padding-right: 5px;
   font: 10px var(--mono); color: #6b7280; }
 .rows .c-coin { display: flex; flex-direction: column; justify-content: center; padding: 0 6px 0 8px; }
@@ -171,6 +189,11 @@ button, input, select { font: inherit; color: inherit; }
 .tf.ld .trk { background-image: none; background-color: rgba(255,255,255,.07); }
 .tf.ld .tx { height: 10px; width: 60%; background: rgba(255,255,255,.06); border-radius: 2px; }
 .tf.ov-lo .pp, .tf.ov-hi .pp { color: var(--zc); }
+/* unsupported (broker 1m/3m/5m until the live backend exists): muted dash */
+.tf.un { justify-content: center; cursor: help; }
+.tf.un .trk { display: none; }
+.tf.un .tx { justify-content: center; }
+.tf.un .pp { color: #374151; font-weight: 400; }
 .z0 { --zc: #f87171; background: var(--zt0); }
 .z1 { --zc: var(--z1); background: var(--zt1); }
 .z2 { --zc: var(--z2); background: var(--zt2); }
@@ -184,8 +207,9 @@ button, input, select { font: inherit; color: inherit; }
 .tf.z0 { background: rgba(127,29,29,.45); }
 
 /* ---------- align column ---------- */
-.rows .c-align { border-left: 1px solid var(--grid); display: flex; align-items: center; justify-content: center;
-  font: 700 14px var(--mono); }
+.rows .c-align { border-left: 1px solid var(--grid); display: block; text-align: center; white-space: nowrap;
+  font: 700 14px/calc(var(--row-h) - 1px) var(--mono); }
+.c-align .ad { font: 400 9.5px var(--mono); opacity: .75; margin-left: 1px; }
 .c-align.a0 { color: var(--z1); } .c-align.a1 { color: var(--z2); } .c-align.a2 { color: var(--z3); }
 .c-align.a3 { color: var(--z5); } .c-align.a4 { color: var(--z6); } .c-align.a5 { color: var(--z8); background: var(--zt8); }
 .c-align.part { opacity: .55; }
@@ -210,6 +234,8 @@ button, input, select { font: inherit; color: inherit; }
   .ctl-search { flex: 1 1 90px; width: 90px; }
   .ctl-sel { max-width: 150px; padding: 3px 4px; font-size: 11px; }
   .chip { padding: 1px 7px; height: 24px; }
+  .chip.pick { padding: 1px 6px; }
+  .tfpick .ctl-lbl { font-size: 10px; }
   .rows .c-rank { font-size: 9px; padding-right: 3px; }
   .rows .c-coin { padding: 0 4px 0 6px; }
   .chg { font-size: 9px; }

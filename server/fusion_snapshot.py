@@ -17,8 +17,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = sys.argv[sys.argv.index('--out') + 1] if '--out' in sys.argv else os.path.join(HERE, 'out')
 CACHE = os.path.join(HERE, 'cache')
 KEEP = 300
-PERIOD = {'1m': (1, 60), '15m': (7, 900), '1h': (9, 3600), '4h': (10, 14400), '1d': (12, 86400), '1w': (13, 604800)}
-LOWER = {'15m': '1m', '1h': '15m', '4h': '1h', '1d': '1h', '1w': '1d'}
+PERIOD = {'1m': (1, 60), '15m': (7, 900), '1h': (9, 3600), '4h': (10, 14400), '1d': (12, 86400), '1w': (13, 604800),
+          '1M': (14, 2548800)}  # 1M: calendar month; 29.5 d only drives need() (refetch ~59 d after last closed label)
+LOWER = {'15m': '1m', '1h': '15m', '4h': '1h', '1d': '1h', '1w': '1d', '1M': '1d'}
 
 GROUPS = [
     ('Metals', 'XAUUSD XAGUSD XPTUSD XPDUSD XCUUSD XAUEUR XAGEUR XAUAUD XALUSD XNIUSD XPBUSD XZNUSD'),
@@ -48,7 +49,8 @@ async def req(c, pt, body):
 
 async def bars(c, aid, sid, tf, now):
     pe, sec = PERIOD[tf]
-    span = {'1m': 4 * 3600, '15m': 10 * 86400, '1h': 30 * 86400, '4h': 120 * 86400, '1d': 600 * 86400, '1w': 5 * 365 * 86400}[tf]
+    span = {'1m': 4 * 3600, '15m': 10 * 86400, '1h': 30 * 86400, '4h': 120 * 86400, '1d': 600 * 86400, '1w': 5 * 365 * 86400,
+            '1M': 10 * 365 * 86400}[tf]
     p = await req(c, 2137, {'ctidTraderAccountId': aid, 'fromTimestamp': (now - span) * 1000,
                             'toTimestamp': (now + sec) * 1000, 'period': pe, 'symbolId': sid})
     out = []
@@ -116,14 +118,35 @@ def forming(lower, last_closed, sec):
     return [label, rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows), rows[-1][4]]
 
 
+def session_month(t_ms):
+    """Fusion D1/MN1 bars are labelled at the session open (~21:00/22:00 UTC the evening before), so +3h
+    gives the trading date; its (year, month) is the calendar month the bar belongs to."""
+    d = time.gmtime(t_ms / 1000 + 3 * 3600)
+    return d.tm_year * 12 + d.tm_mon
+
+
+def forming_month(lower_d1, last_closed):
+    """Monthly forming bar = D1 rows (closed + forming) whose session month is after the last closed month."""
+    if not last_closed:
+        return None
+    m = session_month(last_closed[0])
+    rows = [r for r in lower_d1 if session_month(r[0]) > m]
+    if not rows:
+        return None
+    return [rows[0][0], rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows), rows[-1][4]]
+
+
 def with_forming(cache):
     """closed bars + synthetic forming bar per TF, cascading M1 → 15m → 1h → 4h/1d → 1w.
     When the market is closed there is no forming bar and the last closed bar acts as current (= chart view)."""
     out, low = {}, cache.get('1m') or []
-    for tf, src in (('15m', None), ('1h', '15m'), ('4h', '1h'), ('1d', '1h'), ('1w', '1d')):
+    for tf, src in (('15m', None), ('1h', '15m'), ('4h', '1h'), ('1d', '1h'), ('1w', '1d'), ('1M', '1d')):
         closed = cache.get(tf) or []
         lower = low if src is None else out.get(src, [])
-        f = forming(lower, closed[-1] if closed else None, PERIOD[tf][1])
+        if tf == '1M':
+            f = forming_month(lower, closed[-1] if closed else None)
+        else:
+            f = forming(lower, closed[-1] if closed else None, PERIOD[tf][1])
         out[tf] = closed + [f] if f else list(closed)
     return out
 
@@ -164,7 +187,7 @@ async def main():
                         except Exception as e:
                             print('ERR', s, tf, e, file=sys.stderr)
                         await asyncio.sleep(0.22)  # <=5 req/s historical limit
-                        if tf == '1m' or not missing_closed(cache.get(tf), cache.get(LOWER[tf]) or [],
+                        if tf in ('1m', '1M') or not missing_closed(cache.get(tf), cache.get(LOWER[tf]) or [],
                                                             PERIOD[tf][1], int(time.time() * 1000)):
                             break
                         await asyncio.sleep(2)  # broker has not published the just-closed bar yet

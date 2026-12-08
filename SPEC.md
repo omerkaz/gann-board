@@ -39,3 +39,8 @@ Zones idx 0..9: `<L, L-L2, L2-L4, L4-L8, L8-MID, MID-U8, U8-U4, U4-U2, U2-H, >H`
 
 ## Look
 Dark, dense, trader-grade. Colors only from palette.js (CSS may mirror them as `--z0..--z9`). Mobile first: the owner mostly opens links from Telegram on a phone, so it must work at 390px wide (horizontal scroll for the grid is OK; sticky coin column). UI text is English. No emojis in the UI chrome.
+
+## Timeframes (v2)
+`TFS = 1m 3m 5m 15m 1h 4h 1d 1w 1M` (store.js), `PRIMARY_TF = '15m'`. `state.activeTfs` + `setActiveTFs(arr)` (board column picker, persisted) — only active TFs are fetched; reason `'tfs'` on change.
+Crypto: REST loads each active TF's 73-bar window once; a Binance `kline_1m` websocket (all coins, ~50 msg/s, an event every minute even with no trades — verified `test/ws_probe.mjs`) gives the live price and rolls 1m/3m/5m/15m locally (gap or missed first minute → REST resync). 1h+ refetch via REST at candle open. Price polling only while the websocket is silent.
+Broker: 15m…1M from the snapshot (1M forming bar = D1 rows by session month, label +3h; verified 12/12 closed months). 1m/3m/5m → `status 'unsupported'` until the live backend (see research/DATA_SOURCES.md).

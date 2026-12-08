@@ -4,16 +4,27 @@
 // Export: mountMap(el). Subscribes to the store itself; redraws <= ~4/s and never while hidden.
 
 import { LEVELS, ZONES } from './gann.js';
-import { state, subscribe, cell, TFS } from './store.js';
+import * as S from './store.js';
 import { ZONE_COLORS, BG, PANEL, GRID, TEXT, MUTED } from './palette.js';
 import { openDetail, fmtPrice } from './detail.js';
 
 const PMIN = -0.15, PMAX = 1.15;          // axis span in box units
 const CLAMP_LO = -0.135, CLAMP_HI = 1.135; // where out-of-range dots are parked (inside the edge band)
 const MIN_GAP_MS = 250;                    // max ~4 data redraws per second
+const PRICE_GAP_MS = 1000;                 // price-only ticks (websocket, every 1-2 s) redraw at most 1/s
 const N_LABELS = 25;                       // always label the top-N by volume
-// align score 0..5 (number of TFs above MID) → colours taken from the zone palette
+const { state, subscribe, cell, TFS } = S;
+const PRIMARY = S.PRIMARY_TF || '15m';
+const BROKER_LTF_MSG = 'Broker 1m/3m/5m needs the live backend';
+// align score = share of active TFs above MID, bucketed 0..5 → colours taken from the zone palette
 const ALIGN_COLORS = [ZONE_COLORS[1], ZONE_COLORS[2], ZONE_COLORS[3], ZONE_COLORS[5], ZONE_COLORS[6], ZONE_COLORS[8]];
+const alignBucket = p => (p.alignD ? Math.round(p.align / p.alignD * 5) : 0);
+// active TFs in TFS order (state.activeTfs from the store; all TFS with an older store)
+function activeTfs() {
+  const a = state.activeTfs;
+  if (Array.isArray(a) && a.length) { const f = TFS.filter(t => a.includes(t)); if (f.length) return f; }
+  return TFS.slice();
+}
 const QUADS = ['tl', 'tr', 'bl', 'br'];
 const GROUPS = ['All', 'Crypto', 'Metals', 'FX', 'Indices', 'Energy', 'Agri'];
 const ALWAYS_LABEL = new Set(['Metals', 'Indices']);
@@ -47,10 +58,15 @@ export function mountMap(el) {
 
   // ---------- DOM ----------
   const ctrls = h('div', 'gm-ctrls');
-  const tfOpts = TFS.map(t => [t, t]);
-  const [cx, selX] = makeSelect('X', tfOpts, '15m');
-  const [cy, selY] = makeSelect('Y', tfOpts, '1d');
-  const [cc, selC] = makeSelect('Color', [['zone', '15m zone'], ['align', 'align score']], 'zone');
+  let act = activeTfs(), actKey = act.join(',');
+  let zTf = act.includes(PRIMARY) ? PRIMARY : act[0];       // colouring TF: 15m, else smallest active
+  const tfOpts = () => act.map(t => [t, t]);
+  // X default: 15m, else the smallest active TF every symbol has (broker rows have no 1m/3m/5m)
+  const pickX = () => (act.includes(PRIMARY) ? PRIMARY : act.find(t => !['1m', '3m', '5m'].includes(t)) || act[0]);
+  const pickY = x => (act.includes('1d') && x !== '1d' ? '1d' : act.slice().reverse().find(t => t !== x) || act[act.length - 1]);
+  const [cx, selX] = makeSelect('X', tfOpts(), pickX());
+  const [cy, selY] = makeSelect('Y', tfOpts(), pickY(selX.value));
+  const [cc, selC] = makeSelect('Color', [['zone', zTf + ' zone'], ['align', 'align score']], 'zone');
   const swap = h('button', 'gm-btn', 'swap');
   swap.type = 'button'; swap.title = 'Swap X and Y';
   const search = h('input', 'gm-search');
@@ -101,8 +117,9 @@ export function mountMap(el) {
     bar.appendChild(midMark);
     const txt = h('span', 'gm-bpct', '--');
     row.append(lab, bar, txt);
+    row.hidden = !act.includes(tf);
     breadth.appendChild(row);
-    bRows[tf] = { segs, txt, midMark, sig: '' };
+    bRows[tf] = { row, segs, txt, midMark, sig: '' };
   }
   const zLegend = h('div', 'gm-zlegend');
   for (const z of ZONES) {
@@ -155,14 +172,21 @@ export function mountMap(el) {
       const a = cell(u.sym, tx), b = cell(u.sym, ty);
       if (!a || !b) continue;
       const cells = {};
-      let align = 0;
-      for (const tf of TFS) { const c = tf === tx ? a : tf === ty ? b : cell(u.sym, tf); cells[tf] = c; if (c && c.aboveMid) align++; }
-      const z15 = cells['15m'] ? cells['15m'].zone : -1;
+      let align = 0, alignD = 0;
+      const st = state.status[u.sym];
+      for (const tf of act) {
+        const c = tf === tx ? a : tf === ty ? b : cell(u.sym, tf);
+        cells[tf] = c;
+        if (st && (st[tf] === 'unsupported' || st[tf] === 'short' || st[tf] === 'flat')) continue;   // can't have a box
+        alignD++;
+        if (c && c.aboveMid) align++;
+      }
+      const z15 = cells[zTf] ? cells[zTf].zone : -1;
       // null quoteVol (broker symbols) → fixed medium radius
       const lv = u.quoteVol > 0 ? (Math.log10(u.quoteVol) - minV) / span : u.quoteVol == null ? 0.5 : 0;
       const r = (small ? 1.6 : 2) + lv * (small ? 4.4 : 6);
       const g = groupOf(u);
-      const p = { u, sym: u.sym, base: u.base || u.sym, rank: u.rank, group: g, a, b, cells, align, z15, r,
+      const p = { u, sym: u.sym, base: u.base || u.sym, rank: u.rank, group: g, a, b, cells, align, alignD, z15, r,
         clipped: a.pos < PMIN || a.pos > PMAX || b.pos < PMIN || b.pos > PMAX };
       out.push(p);
       q[(b.aboveMid ? 't' : 'b') + (a.aboveMid ? 'r' : 'l')].push(p);
@@ -174,7 +198,7 @@ export function mountMap(el) {
   }
 
   function colorOf(p) {
-    if (selC.value === 'align') return ALIGN_COLORS[p.align];
+    if (selC.value === 'align') return ALIGN_COLORS[alignBucket(p)];
     return p.z15 >= 0 ? ZONE_COLORS[p.z15] : MUTED;
   }
 
@@ -323,19 +347,21 @@ export function mountMap(el) {
     if (!p) { tip.hidden = true; return; }
     const price = state.prices[p.sym];
     let rows = '';
-    for (const tf of TFS) {
+    const st = state.status[p.sym] || {};
+    for (const tf of act) {
       const c = p.cells[tf];
       const mark = tf === X() ? 'x' : tf === Y() ? 'y' : '';
+      const why = st[tf] === 'unsupported' ? 'needs live backend' : st[tf] === 'short' ? 'n/a (&lt;73 bars)' : '--';
       rows += c
         ? `<tr><td>${tf}<sup>${mark}</sup></td><td class="gm-num">${pct(c.pos)}</td><td><i class="gm-chip" style="background:${ZONE_COLORS[c.zone]}"></i>${c.zoneKey}</td><td class="${c.aboveMid ? 'gm-up' : 'gm-dn'}">${c.aboveMid ? '&gt;MID' : '&lt;MID'}</td></tr>`
-        : `<tr><td>${tf}</td><td colspan="3" class="gm-muted">--</td></tr>`;
+        : `<tr${st[tf] === 'unsupported' ? ` title="${BROKER_LTF_MSG}"` : ''}><td>${tf}</td><td colspan="3" class="gm-muted">${why}</td></tr>`;
     }
     const ch = p.u.change24h;
     const chTxt = ch == null || !isFinite(ch) ? '<span class="gm-num gm-muted">\u2014</span>'
       : `<span class="gm-num ${ch >= 0 ? 'gm-up' : 'gm-dn'}">${ch >= 0 ? '+' : ''}${(+ch).toFixed(2)}%</span>`;
     const meta = p.group === 'Crypto' && p.rank ? `#${p.rank}` : p.group;
     tip.innerHTML = `<div class="gm-tip-h"><b>${p.base}</b><span class="gm-num">${fmtPrice(price, p.u)}</span>${chTxt}</div>`
-      + `<table>${rows}</table><div class="gm-tip-f"><span>align ${p.align}/5 &middot; ${meta}</span>`
+      + `<table>${rows}</table><div class="gm-tip-f"><span>align ${p.align}/${p.alignD} &middot; ${meta}</span>`
       + `<button type="button" class="gm-open" data-sym="${p.sym}">chart</button></div>`;
     tip.hidden = false;
     // position next to the dot, kept inside the wrap
@@ -377,7 +403,7 @@ export function mountMap(el) {
       c.type = 'button';
       c.dataset.sym = p.sym;
       c.style.borderLeftColor = colorOf(p);
-      c.title = `${p.base}  ${tx} ${pct(p.a.pos)}  ${ty} ${pct(p.b.pos)}  align ${p.align}/5`;
+      c.title = `${p.base}  ${tx} ${pct(p.a.pos)}  ${ty} ${pct(p.b.pos)}  align ${p.align}/${p.alignD}`;
       frag.appendChild(c);
     }
     chips.appendChild(frag);
@@ -390,7 +416,7 @@ export function mountMap(el) {
 
   // ---------- breadth strip ----------
   function updateBreadth() {
-    for (const tf of TFS) {
+    for (const tf of act) {
       const counts = new Array(10).fill(0);
       let n = 0, above = 0;
       for (const u of state.universe) {
@@ -442,13 +468,13 @@ export function mountMap(el) {
   function updateLegend() {
     legend.textContent = '';
     if (selC.value === 'align') {
-      legend.appendChild(h('span', 'gm-muted', 'align = TFs above MID (of 5):'));
+      legend.appendChild(h('span', 'gm-muted', `align = share of the ${act.length} active TFs above MID:`));
       ALIGN_COLORS.forEach((c, i) => {
         const it = h('span', 'gm-zl'); const sw = h('i'); sw.style.background = c;
-        it.append(sw, document.createTextNode(String(i))); legend.appendChild(it);
+        it.append(sw, document.createTextNode(i * 20 + '%')); legend.appendChild(it);
       });
     } else {
-      legend.appendChild(h('span', 'gm-muted', 'color = 15m zone'));
+      legend.appendChild(h('span', 'gm-muted', zTf === PRIMARY ? `color = ${zTf} zone` : `color = ${zTf} zone (${PRIMARY} not active)`));
     }
     legend.appendChild(h('span', 'gm-muted', ' \u00b7 size = 24h volume (broker symbols: fixed) \u00b7 ringed = off-scale \u00b7 tap a corner count to list coins'));
   }
@@ -476,10 +502,10 @@ export function mountMap(el) {
     updateQList();
     updateStatus();
   }
-  function request(now) {
+  function request(now, gap = MIN_GAP_MS) {
     dirty = true;
     if (timer) return;
-    const wait = now ? 0 : Math.max(0, MIN_GAP_MS - (performance.now() - lastDraw));
+    const wait = now ? 0 : Math.max(0, gap - (performance.now() - lastDraw));
     timer = setTimeout(() => { timer = null; requestAnimationFrame(frame); }, wait);
   }
 
@@ -601,7 +627,28 @@ export function mountMap(el) {
   selC.addEventListener('change', () => { updateLegend(); qlistSig = ''; request(true); });
   swap.addEventListener('click', () => { const a = selX.value; selX.value = selY.value; selY.value = a; qlistSig = ''; request(true); });
 
-  const unsub = subscribe(() => request(false));
+  // active TF set changed (store reason 'tfs'): X/Y options, breadth rows, colouring TF, legend
+  function syncTfs() {
+    const a = activeTfs(), key = a.join(',');
+    if (key === actKey) return false;
+    act = a; actKey = key;
+    zTf = act.includes(PRIMARY) ? PRIMARY : act[0];
+    selC.options[0].textContent = zTf + ' zone';
+    let x = selX.value, y = selY.value;
+    if (!act.includes(x)) x = pickX();
+    if (!act.includes(y) || (y === x && act.length > 1)) y = pickY(x);
+    for (const s of [selX, selY]) s.replaceChildren(...act.map(t => { const o = h('option', null, t); o.value = t; return o; }));
+    selX.value = x; selY.value = y;
+    for (const tf of TFS) { bRows[tf].row.hidden = !act.includes(tf); bRows[tf].sig = ''; }
+    updateLegend();
+    qlistSig = '';
+    return true;
+  }
+
+  const unsub = subscribe((s, reason) => {
+    if (reason === 'tfs' || reason === 'universe') { if (syncTfs()) { request(true); return; } }
+    request(false, reason === 'prices' ? PRICE_GAP_MS : MIN_GAP_MS);
+  });
   updateLegend();
   resize();
   request(true);
@@ -609,7 +656,7 @@ export function mountMap(el) {
   const api = {
     redraw: () => request(true),
     // introspection (tests / other views): plotted points with canvas coords + quadrant counts
-    points: () => pts.map(p => ({ sym: p.sym, x: p.x, y: p.y, r: p.r, ax: p.a.pos, by: p.b.pos, align: p.align })),
+    points: () => pts.map(p => ({ sym: p.sym, x: p.x, y: p.y, r: p.r, ax: p.a.pos, by: p.b.pos, align: p.align, alignD: p.alignD })),
     quadrants: () => Object.fromEntries(QUADS.map(k => [k, quad[k].length])),
     setGroup: g => { if (GROUPS.includes(g)) setGroup(g); },
     destroy() { unsub(); ro.disconnect(); window.removeEventListener('resize', resize); clearTimeout(timer); el.textContent = ''; delete el.__gannMap; },
