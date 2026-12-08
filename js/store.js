@@ -74,7 +74,7 @@ async function loadBox(sym, tf, track, attempt = 0) {
     const box = boxFromKlines(k), prev = row[tf];
     if (!prev || !box || box.openTime >= prev.openTime) {                // ignore out-of-order responses
       row[tf] = box;
-      if (LOCAL_TFS.has(tf) && k.length >= N) (win[sym] ||= {})[tf] = { closed: k.slice(-N, -1), forming: k[k.length - 1] };
+      if (LOCAL_TFS.has(tf) && k.length >= N) (win[sym] ||= {})[tf] = initWin(k);
     }
     st[tf] = box ? 'ok' : (k.length < N ? 'short' : 'flat');
   } catch (e) {
@@ -97,31 +97,52 @@ async function loadBoxes(syms, tfs, track) {
 }
 
 // ── Binance websocket → live price + local rollover of LOCAL_TFS
+// Window per sym/tf: closed (72), fp = forming bar open time, base = aggregate of the forming bar's COMPLETED
+// minutes (or the REST forming bar), cur = latest event of the current minute. Binance revises a minute's values
+// while it forms (e.g. the first event can carry a provisional open), so each event REPLACES cur rather than
+// being merged — forming = merge(base, cur) is then exactly what REST will report.
+const merge = (fp, b, c) => !b ? [fp, c[1], c[2], c[3], c[4]] : !c ? b
+  : [fp, b[1], Math.max(b[2], c[2]), Math.min(b[3], c[3]), c[4]];
+
+function initWin(k) {
+  const f = k[k.length - 1];
+  return { closed: k.slice(-N, -1), fp: f[0], base: f, curT: null, cur: null };
+}
+
+function setBox(sym, tf, w) {
+  const box = boxFromKlines([...w.closed, merge(w.fp, w.base, w.cur)]);
+  state.boxes[sym][tf] = box;
+  state.status[sym][tf] = box ? 'ok' : 'flat';
+  emit('boxes');
+}
+
 function onKline(sym, k) {                       // k = [t1m, o, h, l, c] of the current 1m bar (so far)
   lastWsMsg = Date.now();
   if (!state.wsLive) { state.wsLive = true; emit('prices'); }
   state.prices[sym] = k[4];
-  const w = win[sym];
-  if (w) {
-    for (const tf in w) {
+  const ws = win[sym];
+  if (ws) {
+    for (const tf in ws) {
       if (!state.activeTfs.includes(tf)) continue;
-      const ms = TF_MS[tf], cur = w[tf], f = cur.forming;
+      const ms = TF_MS[tf], w = ws[tf];
       const p = Math.floor(k[0] / ms) * ms;
-      if (p === f[0]) {                          // same TF bar: extend
-        if (k[2] > f[2]) f[2] = k[2];
-        if (k[3] < f[3]) f[3] = k[3];
-        f[4] = k[4];
-      } else if (p > f[0]) {
-        // new TF bar. Exact only if it directly follows and this 1m bar is its first minute (true open).
-        if (p !== f[0] + ms || k[0] !== p) { resyncBox(sym, tf); continue; }
-        cur.closed.push(f);
-        if (cur.closed.length > N - 1) cur.closed.shift();
-        cur.forming = [p, k[1], k[2], k[3], k[4]];
-        const box = boxFromKlines([...cur.closed, cur.forming]);
-        state.boxes[sym][tf] = box;
-        state.status[sym][tf] = box ? 'ok' : 'flat';
-        emit('boxes');
-      }                                          // p < f[0]: stale event, ignore
+      if (p === w.fp) {
+        if (w.curT === k[0]) {
+          const openChanged = !w.base && w.cur[1] !== k[1];
+          w.cur = k;
+          if (openChanged) setBox(sym, tf, w);   // first minute's open revised → box open moves
+        } else if (w.curT === null || k[0] > w.curT) {
+          if (w.cur) w.base = merge(w.fp, w.base, w.cur);
+          w.curT = k[0]; w.cur = k;
+        }                                        // k[0] < curT: stale event
+      } else if (p > w.fp) {
+        // new TF bar. Exact only if it directly follows and this event is its first minute (true open).
+        if (p !== w.fp + ms || k[0] !== p) { resyncBox(sym, tf); continue; }
+        w.closed.push(merge(w.fp, w.base, w.cur));
+        if (w.closed.length > N - 1) w.closed.shift();
+        w.fp = p; w.base = null; w.curT = k[0]; w.cur = k;
+        setBox(sym, tf, w);
+      }                                          // p < fp: stale event, ignore
     }
   }
   emit('prices');
